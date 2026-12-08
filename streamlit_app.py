@@ -22288,12 +22288,16 @@ WMA_WEIGHTS = np.array([0.03, 0.07, 0.12, 0.28, 0.50])
 HIST_WEIGHT = 0.03
 
 class PredictionEngine:
-    def __init__(self, file_bytes, excluded_ids, alpha, beta, min_lager, min_order, mesecni_trosak=0, analitika_meseci=None, min_per_artikal=None, meseci=1.0, max_per_artikal=None, syx_objekti=None, magacin=None):
+    def __init__(self, file_bytes, excluded_ids, alpha, beta, min_lager, min_order, mesecni_trosak=0, analitika_meseci=None, min_per_artikal=None, meseci=1.0, max_per_artikal=None, syx_objekti=None, magacin=None, maskking_objekti=None):
         self.file_bytes = file_bytes; self.excluded = excluded_ids
         self.alpha = alpha; self.beta = beta; self.min_lager = min_lager; self.min_order = min_order
         self.min_per_artikal = min_per_artikal
         self.max_per_artikal = max_per_artikal
         self.syx_objekti = syx_objekti  # set ID-jeva koji smeju SYX; None = bez ograničenja
+        # objekti u kojima smo ulistani SAMO sa Maskking — u njima se predlaže
+        # iskljucivo Maskking, sve ostalo ide na 0
+        self.maskking_objekti = (set(int(_x) for _x in maskking_objekti)
+                                 if maskking_objekti else None)
         self.meseci = meseci if (meseci and meseci > 0) else 1.0
         self.mesecni_trosak = mesecni_trosak
         self.analitika_meseci = analitika_meseci
@@ -22310,6 +22314,66 @@ class PredictionEngine:
                 continue
         self.magacin_izvestaj = []
     def log(self, msg): self.logs.append(msg)
+
+    def relokacija_df(self, kljuc, horizont):
+        """Koliko dugo traje zaliha po objektu i sta nece izaci do zadatog roka.
+
+        kljuc    = deo naziva grupe ("NERD", "HQD"); SYX se ne gleda.
+        horizont = broj meseci (NERD do marta = 4, HQD = 12).
+        Obrt = lager / predikcija (za koliko meseci izlazi).
+        Za relokaciju = lager - predikcija * horizont (visak koji nece izaci)."""
+        _mn = {1:'Jan',2:'Feb',3:'Mar',4:'Apr',5:'Maj',6:'Jun',7:'Jul',8:'Avg',
+               9:'Sep',10:'Okt',11:'Nov',12:'Dec'}
+        try:
+            _g0, _m0 = int(self.meseci_order[-1][0]), int(self.meseci_order[-1][1])
+        except Exception:
+            _g0, _m0 = 0, 0
+        def _mes(_k):
+            if not _g0:
+                return ""
+            _mm = _m0 + int(_k); _gg = _g0
+            while _mm > 12:
+                _mm -= 12; _gg += 1
+            return _mn.get(_mm, '?') + " " + str(_gg)
+        _hor = max(int(horizont or 1), 1)
+        _out = []
+        for _, _r in self.df_result.iterrows():
+            _gr = str(_r.get('Grupa') or '')
+            if str(kljuc).upper() not in _gr.upper():
+                continue
+            _lag = int(_r.get('Lager_danas', 0) or 0)
+            if _lag <= 0:
+                continue
+            _pred = int(_r.get('Predikcija', 0) or 0)
+            _out.append({
+                "ID Komitenta": int(_r['ID KOMITENTA']),
+                "ID Artikla": int(_r['id artikla']),
+                "Naziv": str(_r.get('Naziv artikla') or ''),
+                "Grupa": _gr,
+                "Predikcija (mesecno)": _pred,
+                "Stanje (lager danas)": _lag,
+                "Obrt (meseci)": (round(_lag / float(_pred), 1) if _pred > 0 else None),
+                "Izlazi do": (_mes(int(_lag / float(_pred)) + 1) if _pred > 0
+                              else "NE IZLAZI"),
+                "Za relokaciju (kom)": max(_lag - _pred * _hor, 0)})
+        _df = pd.DataFrame(_out)
+        if len(_df):
+            _df = _df.sort_values(["Za relokaciju (kom)", "Stanje (lager danas)"],
+                                  ascending=False).reset_index(drop=True)
+        return _df
+
+    def relokacija_rok(self, horizont):
+        """Naziv meseca do kog se gleda (npr. 4 -> 'Mar 2027')."""
+        _mn = {1:'Jan',2:'Feb',3:'Mar',4:'Apr',5:'Maj',6:'Jun',7:'Jul',8:'Avg',
+               9:'Sep',10:'Okt',11:'Nov',12:'Dec'}
+        try:
+            _g0, _m0 = int(self.meseci_order[-1][0]), int(self.meseci_order[-1][1])
+        except Exception:
+            return ""
+        _mm = _m0 + max(int(horizont or 1), 1); _gg = _g0
+        while _mm > 12:
+            _mm -= 12; _gg += 1
+        return _mn.get(_mm, '?') + " " + str(_gg)
 
     def _magacin_limit(self):
         """PORUDZBINA NA OSNOVU LAGERA — koliko stvarno možemo da pošaljemo.
@@ -22952,6 +23016,24 @@ class PredictionEngine:
             self.df_result.loc[_van, 'Porudzbina_2'] = 0
             self.df_result.loc[_van, 'Porudzbina_1'] = 0
             self.log(f"SYX ograničenje: dozvoljeno u {len(_syx)} objekata; nulirano u ostalima ({_nsyx} stavki).")
+        # Objekti u kojima smo ulistani SAMO sa Maskking — tu ide samo Maskking
+        _mk = getattr(self, "maskking_objekti", None)
+        if _mk and 'Grupa' in self.df_result.columns:
+            _gm = self.df_result['Grupa'].astype(str).str.upper()
+            _nm = (self.df_result['Naziv artikla'].astype(str).str.upper()
+                   if 'Naziv artikla' in self.df_result.columns else _gm)
+            _je_mk = (_gm.str.contains('MASKKING') | _gm.str.contains('MASKING')
+                      | _nm.str.contains('MASKKING') | _nm.str.contains('MASKING'))
+            _van_mk = self.df_result['ID KOMITENTA'].isin(_mk) & (~_je_mk)
+            _nmk = int(((self.df_result['Porudzbina_2'] > 0) & _van_mk).sum())
+            self.df_result.loc[_van_mk, 'Porudzbina_2'] = 0
+            self.df_result.loc[_van_mk, 'Porudzbina_1'] = 0
+            _ima_mk = int(_je_mk.sum())
+            self.log("Maskking ogranicenje: u " + str(len(_mk)) + " objekata ide samo "
+                     "Maskking; ostali artikli nulirani (" + str(_nmk) + " stavki)."
+                     + ("" if _ima_mk else "  PAZNJA: u fajlu nema nijednog artikla "
+                        "sa 'Maskking' u nazivu ili grupi — ti objekti ostaju bez "
+                        "porudzbine."))
     def _apply_min_order(self):
         self.adjustments = []
         if self.min_order is None or self.min_order <= 0: return
@@ -23451,6 +23533,48 @@ def create_excel(engine, ukljuci_model=True):
         a_ml2 = engine.analitika_labels if engine.analitika_labels else ml
         for i in range(len(a_ml2)): ws_akc.column_dimensions[get_column_letter(19+i)].width=11
         ws_akc.auto_filter.ref=f"A1:{get_column_letter(len(headers))}{len(engine.df_promo)+1}"
+    # ===== RELOKACIJA: za koliko izlazi zaliha i sta treba premestiti =====
+    for _ime_r, _kljuc_r, _hor_r, _boja_r in (
+            ("NERD 2000 - relokacija", "NERD",
+             int(getattr(engine, "relok_nerd", 4) or 4),
+             PatternFill('solid', fgColor='B45309')),
+            ("HQD - relokacija", "HQD",
+             int(getattr(engine, "relok_hqd", 12) or 12),
+             PatternFill('solid', fgColor='2F5496'))):
+        try:
+            _dfr = engine.relokacija_df(_kljuc_r, _hor_r)
+        except Exception:
+            _dfr = pd.DataFrame()
+        if not len(_dfr):
+            continue
+        _wsr = wb.create_sheet(_ime_r)
+        _hdr_r = list(_dfr.columns)
+        for _c, _h in enumerate(_hdr_r, 1):
+            _cl = _wsr.cell(1, _c, _h); _cl.font = hfn; _cl.fill = _boja_r
+            _cl.alignment = caw; _cl.border = tb
+        for _i, (_, _rw) in enumerate(_dfr.iterrows(), 2):
+            for _c, _h in enumerate(_hdr_r, 1):
+                _v = _rw[_h]
+                _v = ("" if (_v is None or (isinstance(_v, float) and pd.isna(_v)))
+                      else (int(_v) if isinstance(_v, (int,)) else _v))
+                _cl = _wsr.cell(_i, _c, _v); _cl.font = dfn; _cl.border = tb
+                _cl.alignment = ca
+                if _h == "Za relokaciju (kom)" and isinstance(_v, int) and _v > 0:
+                    _cl.font = Font(name='Arial', size=9, bold=True, color='C00000')
+                    _cl.fill = PatternFill('solid', fgColor='FDE8E8')
+                if _h == "Izlazi do" and _v == "NE IZLAZI":
+                    _cl.font = Font(name='Arial', size=9, bold=True, color='C00000')
+        _wsr.column_dimensions['A'].width = 13; _wsr.column_dimensions['B'].width = 11
+        _wsr.column_dimensions['C'].width = 48; _wsr.column_dimensions['D'].width = 12
+        for _cl2 in ('E', 'F', 'G', 'H', 'I'):
+            _wsr.column_dimensions[_cl2].width = 17
+        _wsr.freeze_panes = 'A2'
+        _wsr.auto_filter.ref = "A1:" + get_column_letter(len(_hdr_r)) + str(len(_dfr) + 1)
+        _wsr.cell(len(_dfr) + 3, 1,
+                  "Obrt = lager / predikcija (za koliko meseci izlazi).  "
+                  "Za relokaciju = lager - predikcija x " + str(_hor_r) + " meseci "
+                  "(ono sto nece izaci do " + str(engine.relokacija_rok(_hor_r)) + ").  "
+                  "SYX se ne prikazuje.").font = Font(name='Arial', size=9, color='6B7280')
     ws3=wb.create_sheet("O modelu"); ws3.column_dimensions['A'].width=100
     info=["OPIS MODELA PREDIKCIJE I PORUDZBINE","",f"=== PREDIKCIJA ZA {engine.pred_label.upper()} ===","",
         "Model predvidja POTENCIJAL PRODAJE.","",
@@ -24633,6 +24757,11 @@ with tab_obj:
                 _o_excl = st.text_area("Isključeni komitenti (ID, zarez)", value=DEFAULT_EXCLUDED, height=90, key="obj_excl")
                 _o_syx = st.text_area("Objekti koji prodaju SYX (ID, zarez)", value="", height=80, key="obj_syx",
                                       placeholder="prazno = SYX ide svima; ako upišeš ID-jeve, SYX se predlaže samo u tim objektima")
+                _o_mask = st.text_area(
+                    "🟣 Objekti ulistani SAMO sa Maskking (ID, zarez)", value="",
+                    height=80, key="obj_mask",
+                    placeholder="prazno = nema takvih; za upisane objekte trebovanje "
+                                "sadrži samo Maskking, ostali artikli idu na 0")
         _o_min_lager = int(_o_ml) if _o_ml.strip().isdigit() else None
         _o_min_order = int(_o_mo) if _o_mo.strip().isdigit() else None
         _o_min_pa = int(_o_mpa) if _o_mpa.strip().isdigit() else None
@@ -24648,6 +24777,15 @@ with tab_obj:
             if _p.isdigit():
                 _o_syx_set.add(int(_p))
         _o_syx_obj = _o_syx_set if _o_syx_set else None
+        _o_mask_set = set()
+        for _part in str(_o_mask or "").replace('\n', ',').split(','):
+            _p = _part.strip()
+            if _p.isdigit():
+                _o_mask_set.add(int(_p))
+        _o_mask_obj = _o_mask_set if _o_mask_set else None
+        if _o_mask_obj:
+            st.caption("🟣 " + str(len(_o_mask_obj)) + " objekata prima SAMO "
+                       "Maskking — ostali artikli se za njih ne predlažu.")
 
         with st.container(border=True):
             st.markdown('<div class="obj-title"><span class="obj-badge green">\u2713</span> Objavi za koleginice</div>', unsafe_allow_html=True)
@@ -24759,7 +24897,7 @@ with tab_obj:
                 else:
                     try:
                         _pb = st.progress(0, "Računam porudžbinu...")
-                        _eng = PredictionEngine(_obytes, _o_excluded, alpha, beta, _o_min_lager, _o_min_order, _o_tr, None, _o_min_pa, meseci=float(_o_mes), max_per_artikal=_o_max_pa, syx_objekti=_o_syx_obj)
+                        _eng = PredictionEngine(_obytes, _o_excluded, alpha, beta, _o_min_lager, _o_min_order, _o_tr, None, _o_min_pa, meseci=float(_o_mes), max_per_artikal=_o_max_pa, syx_objekti=_o_syx_obj, maskking_objekti=_o_mask_obj)
                         _res = _eng.run(_pb)
                         _pb.empty()
                         if not getattr(_eng, "has_promet", True):
@@ -24849,6 +24987,17 @@ with tab_ana:
             _maxpa_str = st.text_input("Maksimum po komadu (po stavci)", value="", placeholder="prazno = bez ograničenja",
                                        help="Gornja granica porudžbine po jednom artiklu (po stavci). Ako je predlog veći, spušta se na ovaj maksimum.")
             max_per_artikal = int(_maxpa_str) if _maxpa_str.strip().isdigit() else None
+            st.markdown("**🔄 Relokacija — za koliko izlazi zaliha**")
+            rel_nerd = st.number_input(
+                "NERD 2000 — rok (meseci)", min_value=1, max_value=36, value=4, step=1,
+                key="ana_rel_nerd",
+                help="Koliko meseci unapred NERD 2000 treba da izađe. 4 = do marta. "
+                     "Što ne izađe do tada — ide u relokaciju.")
+            rel_hqd = st.number_input(
+                "HQD — rok (meseci)", min_value=1, max_value=36, value=12, step=1,
+                key="ana_rel_hqd",
+                help="Isto za HQD — što ne izađe za toliko meseci ide u relokaciju. "
+                     "SYX se ne gleda.")
         with pc2:
             st.markdown("**💰 Troškovi**")
             mesecni_trosak = st.number_input(
@@ -24860,6 +25009,13 @@ with tab_ana:
             st.markdown("**🧊 Objekti koji prodaju SYX**")
             syx_str = st.text_area("ID-evi (prazno = SYX ide svima)", value="", height=70, key="ana_syx",
                                    help="Ako upišeš ID-jeve, SYX vrećice se predlažu u porudžbini samo u tim objektima; u ostalima se stave na 0.")
+            st.markdown("**🟣 Objekti ulistani SAMO sa Maskking**")
+            mask_str = st.text_area(
+                "ID-evi (prazno = nema takvih objekata)", value="", height=70,
+                key="ana_mask",
+                help="Objekti u kojima smo ulistani iskljucivo sa Maskking. Za njih se "
+                     "predlaže SAMO Maskking — svi ostali artikli (HQD, NERD, SYX) "
+                     "idu na 0.")
             st.markdown("**🏭 Naš magacin — šta nemamo / koliko imamo**")
             mag_str = st.text_area(
                 "ID artikla  ·  ili  ID=količina", value="", height=90, key="ana_mag",
@@ -24876,6 +25032,15 @@ with tab_ana:
         p = part.strip()
         if p.isdigit(): syx_set.add(int(p))
     syx_objekti = syx_set if syx_set else None
+    mask_set = set()
+    for part in str(mask_str or "").replace('\n', ',').split(','):
+        p = part.strip()
+        if p.isdigit():
+            mask_set.add(int(p))
+    maskking_objekti = mask_set if mask_set else None
+    if maskking_objekti:
+        st.caption("🟣 Samo Maskking u " + str(len(maskking_objekti))
+                   + " objekata — u njima se ostali artikli ne poručuju.")
     magacin = {}
     for part in str(mag_str or "").replace('\n', ',').replace(';', ',').split(','):
         p = part.strip()
@@ -24927,7 +25092,9 @@ with tab_ana:
         if st.button("🚀 POKRENI ANALIZU", use_container_width=True):
             progress_bar = st.progress(0)
             try:
-                engine = PredictionEngine(file_bytes, excluded, alpha, beta, min_lager, min_order, mesecni_trosak, selected_meseci, min_per_artikal, meseci=float(meseci_ana), max_per_artikal=max_per_artikal, syx_objekti=syx_objekti, magacin=magacin)
+                engine = PredictionEngine(file_bytes, excluded, alpha, beta, min_lager, min_order, mesecni_trosak, selected_meseci, min_per_artikal, meseci=float(meseci_ana), max_per_artikal=max_per_artikal, syx_objekti=syx_objekti, magacin=magacin, maskking_objekti=maskking_objekti)
+                engine.relok_nerd = int(rel_nerd)
+                engine.relok_hqd = int(rel_hqd)
                 result = engine.run(progress_bar)
                 st.session_state["last_engine"] = engine
                 st.session_state["last_result"] = result
@@ -24981,6 +25148,24 @@ with tab_ana:
                                       "Imamo u magacinu": _x[2],
                                       "Šalje se (kom)": _x[3]} for _x in _mi]),
                                     hide_index=True, use_container_width=True)
+                    for _ime_r, _kl_r, _hor_r in (("NERD 2000", "NERD", int(rel_nerd)),
+                                                  ("HQD", "HQD", int(rel_hqd))):
+                        try:
+                            _dfr = engine.relokacija_df(_kl_r, _hor_r)
+                        except Exception:
+                            _dfr = pd.DataFrame()
+                        if not len(_dfr):
+                            continue
+                        _vis = int(_dfr["Za relokaciju (kom)"].sum())
+                        _nobj = int((_dfr["Za relokaciju (kom)"] > 0).sum())
+                        with st.expander("🔄 " + _ime_r + " — relokacija: "
+                                         + f"{_vis:,}" + " kom ne izlazi do "
+                                         + str(engine.relokacija_rok(_hor_r))
+                                         + "  (" + str(_nobj) + " stavki)"):
+                            st.caption("Obrt = lager ÷ predikcija (za koliko meseci izlazi). "
+                                       "Za relokaciju = lager − predikcija × "
+                                       + str(_hor_r) + " meseci. SYX se ne gleda.")
+                            st.dataframe(_dfr, hide_index=True, use_container_width=True)
                     st.markdown("")
                     st.markdown("<div style='margin:24px 0 4px 0;'></div>", unsafe_allow_html=True)
                     ml = engine.mesec_labels
